@@ -1,0 +1,707 @@
+rules_version = '2';
+
+// قواعد أمان Firestore لتطبيق عَبِّر (abber-245dd)
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // داخل بحساب حقيقي (إيميل / جوجل). الدخول المجهول (Anonymous) ما بينحسب هون،
+    // فما بيقدر يحجز ولا يبعت إشعارات ولا يقرأ الأخصائيين ولا الإعدادات.
+    function signedIn() {
+      return request.auth != null
+        && request.auth.token.firebase.sign_in_provider != 'anonymous';
+    }
+
+    // صورة مصغّرة كنص (data:image/...;base64) أو صورة من التطبيق (assets/)، لحد 200KB
+    // (الخطة المجانية: بلا Storage)
+    function validPhoto(d) {
+      return d.get('photo', null) == null
+        || (d.photo is string && d.photo.size() <= 200000
+            && (d.photo.matches('data:image/(jpeg|png);base64,.*') || d.photo.matches('assets/.*')));
+    }
+
+    // مسار الصورة على Supabase Storage (المسار بس، الصورة نفسها هناك).
+    // لازم يكون بالضبط المسار المتوقع لصاحب المستند (بيبلّش بـ uid تبعه).
+    function validPhotoPath(d, expected) {
+      return d.get('photoPath', null) == null || d.photoPath == expected;
+    }
+
+    // أي دخول، حتى المجهول. بينستعمل بس بطلبات انضمام الأخصائيين ووثائقها
+    // (المتقدّم ما عنده حساب لسا).
+    function applicantSignedIn() {
+      return request.auth != null;
+    }
+
+    // أدمن فعّال: عضو الفريق اللي انشال (disabled) بيخسر الصلاحية فورًا،
+    // حتى لو التوكن تبعه لسا شغّال
+    // (نفس المستند مرتين بينحسب قراءة وحدة)
+    function isAdmin() {
+      return signedIn()
+        && get(/databases/$(database)/documents/users/$(request.auth.uid)).data.role == 'admin'
+        && get(/databases/$(database)/documents/users/$(request.auth.uid)).data.get('disabled', false) != true;
+    }
+
+    // أدوار فريق الإدارة (users/{uid}.adminRole). كلهم بيقرأوا كل إشي (isAdmin)،
+    // والكتابة حسب الدور. بلا adminRole (أو قيمة غريبة) = support، أقل صلاحية.
+    function adminRoleIn(roles) {
+      return isAdmin()
+        && get(/databases/$(database)/documents/users/$(request.auth.uid)).data.get('adminRole', 'support') in roles;
+    }
+    // مدير النظام: الفريق والأدوار، الأسعار، إيصالات الاشتراك، الحذف
+    function isOwner() {
+      return adminRoleIn(['owner']);
+    }
+    // مشرف أو أعلى: طلبات الانضمام وحساب الأخصائي، حماية الطفل، تعطيل ولي أمر/أخصائي
+    function isSupervisor() {
+      return adminRoleIn(['owner', 'supervisor']);
+    }
+    // ملف أدمن لازم يكون فيه adminRole صحيح دايمًا
+    function validAdminRole(d) {
+      return d.role != 'admin' || d.get('adminRole', null) in ['owner', 'supervisor', 'support'];
+    }
+
+    // users/{uid}: الملف الأساسي لكل مستخدم (ولي أمر / أخصائي / أدمن)
+    match /users/{uid} {
+
+      // كل مستخدم بيقرأ ملفه فقط، والأدمن بيقرأ الكل
+      allow read: if signedIn() && (request.auth.uid == uid || isAdmin());
+
+      // ولي الأمر بينشئ ملفه بنفسه — وما بيقدر يعطي حاله دور أخصائي أو أدمن.
+      // حسابات الأخصائيين: المشرف أو مدير النظام (قبول طلب الانضمام).
+      // حسابات فريق الإدارة: مدير النظام بس، ودايمًا مع adminRole.
+      allow create: if (isOwner() && validAdminRole(request.resource.data))
+        || (isSupervisor()
+            && request.resource.data.role == 'therapist'
+            && !request.resource.data.keys().hasAny(['adminRole', 'disabled']))
+        || (signedIn()
+            && request.auth.uid == uid
+            && request.resource.data.uid == uid
+            && request.resource.data.role == 'guardian'
+            && request.resource.data.mustChangePassword == false
+            && request.resource.data.email == request.auth.token.email
+            && !request.resource.data.keys().hasAny(['adminRole', 'disabled']));
+
+      // الأدمن:
+      //  - مدير النظام: أي ملف، بس ما بيغيّر adminRole تبعه هو (ولا بيشيل حاله من الفريق)
+      //  - المشرف: بس تعطيل/تفعيل ولي أمر أو أخصائي
+      // المستخدم بيعدّل ملفه، بس ما بيغيّر دوره ولا adminRole ولا إيميله ولا uid ولا disabled
+      // (تعطيل الحساب من الأدمن)، و mustChangePassword مسموح تتحول لـ false فقط.
+      allow update: if (isOwner()
+            && validAdminRole(request.resource.data)
+            && (request.auth.uid != uid
+                || (request.resource.data.role == resource.data.role
+                    && request.resource.data.get('adminRole', null) == resource.data.get('adminRole', null)
+                    && request.resource.data.get('disabled', false) == resource.data.get('disabled', false))))
+        || (isSupervisor()
+            && resource.data.role in ['guardian', 'therapist']
+            && changedOnly(['disabled'])
+            && request.resource.data.disabled is bool)
+        || (
+        signedIn()
+        && request.auth.uid == uid
+        && request.resource.data.role == resource.data.role
+        && request.resource.data.get('adminRole', null) == resource.data.get('adminRole', null)
+        && request.resource.data.email == resource.data.email
+        && request.resource.data.uid == resource.data.uid
+        && request.resource.data.get('disabled', false) == resource.data.get('disabled', false)
+        // ملف ولي الأمر: الهاتف والصلة بالطفل (نص قصير)
+        && request.resource.data.get('phone', '') is string
+        && request.resource.data.get('phone', '').size() <= 30
+        && (request.resource.data.get('relationship', null) == null
+            || (request.resource.data.relationship is string && request.resource.data.relationship.size() <= 30))
+        && validPhoto(request.resource.data)
+        && validPhotoPath(request.resource.data, uid + '/profile.jpg')
+        && (request.resource.data.mustChangePassword == resource.data.mustChangePassword
+            || request.resource.data.mustChangePassword == false)
+      );
+
+      // حذف الحساب: المستخدم بيحذف ملفه هو (من "حذف الحساب" بالتطبيق)، ومدير النظام أي ملف.
+      // الحساب المعطّل ما بيحذف ملفه (وإلا بيرجع ينشئه من جديد ويلتف على التعطيل).
+      allow delete: if isOwner() || (signedIn() && request.auth.uid == uid
+        && resource.data.get('disabled', false) != true);
+
+      // users/{uid}/inbox/{nid}: صندوق إشعارات المستخدم (بدل Cloud Functions)
+      //  - المستقبل بس: بيقرأ، وبيعلّم مقروء (read=true وبس)، وبيحذف.
+      //  - المرسل: بيكتب مرة وحدة بس، وما بيعدّل ولا بيحذف ولا بيقرأ.
+      //  - لازم يكون في حجز بين الطرفين، والنوع حسب اتجاهه، وحقول ونص محدودين.
+      match /inbox/{nid} {
+        function validNotice() {
+          let d = request.resource.data;
+          let bPath = /databases/$(database)/documents/bookings/$(d.bookingId);
+          let guardianTypes = ['booking_request', 'payment_sent', 'message'];
+          let therapistTypes = ['booking_approved', 'booking_declined', 'payment_confirmed',
+                                'payment_missing', 'report', 'session', 'message'];
+          return signedIn()
+            && request.auth.uid != uid
+            && d.keys().hasOnly(['type', 'from', 'bookingId', 'title', 'body', 'createdAt', 'read'])
+            && d.keys().hasAll(['type', 'from', 'bookingId', 'title', 'body', 'createdAt', 'read'])
+            && d.from == request.auth.uid
+            && d.read == false
+            && d.createdAt == request.time
+            && d.title is string && d.title.size() > 0 && d.title.size() <= 80
+            && d.body is string && d.body.size() <= 300
+            && d.bookingId is string && d.bookingId.size() <= 200
+            && exists(bPath)
+            && ((get(bPath).data.guardianUid == request.auth.uid
+                  && get(bPath).data.therapistUid == uid
+                  && d.type in guardianTypes)
+                || (get(bPath).data.therapistUid == request.auth.uid
+                  && get(bPath).data.guardianUid == uid
+                  && d.type in therapistTypes));
+        }
+        allow read, delete: if signedIn() && request.auth.uid == uid;
+        allow update: if signedIn() && request.auth.uid == uid
+          && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['read'])
+          && request.resource.data.read == true;
+        allow create: if validNotice();
+      }
+
+      // users/{uid}/children/{childId}: أطفال ولي الأمر.
+      // ولي الأمر بيقرأ ويكتب أطفاله بس، والأدمن بيقرأ.
+      match /children/{childId} {
+        function validChild() {
+          let d = request.resource.data;
+          return d.id == childId
+            && validPhoto(d)
+            && validPhotoPath(d, uid + '/children/' + childId + '.jpg')
+            && d.name is string && d.name.size() > 0 && d.name.size() <= 60
+            && d.age is int && d.age >= 0 && d.age <= 18;
+        }
+
+        allow read: if signedIn() && (request.auth.uid == uid || isAdmin());
+        allow create, update: if signedIn() && request.auth.uid == uid && validChild();
+        allow delete: if signedIn() && request.auth.uid == uid;
+
+        // users/{uid}/children/{childId}/data/{doc}: تقدّم الطفل ومشاعره (progress)
+        // ولي الأمر بيقرأ ويكتب. الأخصائي بيقرأ بس إذا حجزه مدفوع ووليّ الأمر
+        // سمح بمشاركة التقارير (bookings/{uid}_{childId}).
+        match /data/{doc} {
+          function linkedTherapist() {
+            let b = /databases/$(database)/documents/bookings/$(uid + '_' + childId);
+            return exists(b)
+              && get(b).data.therapistUid == request.auth.uid
+              && get(b).data.status == 'PAID'
+              && get(b).data.shareReports == true;
+          }
+          allow read: if signedIn() && (request.auth.uid == uid || isAdmin() || linkedTherapist());
+          // حماية بسيطة: عدد الحقول محدود (المستند حقول تقدّم + قائمة مشاعر)
+          allow write: if signedIn() && request.auth.uid == uid
+            && (request.resource == null || request.resource.data.size() < 40);
+        }
+      }
+    }
+
+    function isTherapist() {
+      return signedIn()
+        && get(/databases/$(database)/documents/users/$(request.auth.uid)).data.role == 'therapist';
+    }
+
+    function changedOnly(keys) {
+      return request.resource.data.diff(resource.data).affectedKeys().hasOnly(keys);
+    }
+
+    // therapists/{uid}: الملف العام للأخصائي (الأهالي بيشوفوه بالبحث)
+    match /therapists/{uid} {
+      function validProfile() {
+        return request.resource.data.name is string && request.resource.data.name.size() <= 80
+          && request.resource.data.published is bool
+          && validPhoto(request.resource.data)
+          && validPhotoPath(request.resource.data, uid + '/profile.jpg');
+      }
+      // مسار تقييم ولي الأمر (معرّفه = معرّف الحجز) اللي انكتب بنفس العملية
+      function reviewPath() {
+        return /databases/$(database)/documents/therapists/$(uid)/reviews/$(request.resource.data.lastReview);
+      }
+      allow read: if signedIn();
+      // الأخصائي بيكتب ملفه، بس ما بيلمس تقييمه (ratingSum / ratingCount / lastReview)
+      allow create: if isSupervisor() || (isTherapist() && request.auth.uid == uid && validProfile()
+        && !request.resource.data.keys().hasAny(['ratingSum', 'ratingCount', 'lastReview']));
+      allow update: if isSupervisor()
+        || (isTherapist() && request.auth.uid == uid && validProfile()
+            && !request.resource.data.diff(resource.data).affectedKeys().hasAny(['ratingSum', 'ratingCount', 'lastReview']))
+        // ولي الأمر قيّم: المجموع بيتغيّر بالزبط بفرق نجومه، والعدد بيزيد 1 بأول تقييم بس
+        || (signedIn()
+            && changedOnly(['ratingSum', 'ratingCount', 'lastReview'])
+            && request.resource.data.lastReview is string
+            && getAfter(reviewPath()).data.by == request.auth.uid
+            && ((!exists(reviewPath())
+                  && request.resource.data.ratingCount == resource.data.get('ratingCount', 0) + 1
+                  && request.resource.data.ratingSum == resource.data.get('ratingSum', 0) + getAfter(reviewPath()).data.stars)
+                || (exists(reviewPath())
+                  && request.resource.data.ratingCount == resource.data.get('ratingCount', 0)
+                  && request.resource.data.ratingSum == resource.data.get('ratingSum', 0)
+                      - get(reviewPath()).data.stars + getAfter(reviewPath()).data.stars)));
+      allow delete: if isOwner() || (signedIn() && request.auth.uid == uid);
+
+      // therapists/{uid}/reviews/{bookingId}: تقييم العائلة (واحد لكل حجز مدفوع)،
+      // ولي الأمر بيكتبه ويعدّله، وبنفس العملية بيتحدّث مجموع الأخصائي.
+      match /reviews/{bookingId} {
+        function reviewBooking() {
+          return get(/databases/$(database)/documents/bookings/$(bookingId)).data;
+        }
+        function tBefore() {
+          return get(/databases/$(database)/documents/therapists/$(uid)).data;
+        }
+        function tAfter() {
+          return getAfter(/databases/$(database)/documents/therapists/$(uid)).data;
+        }
+        // المجموع والعدد بملف الأخصائي اتغيّروا بالزبط بنفس العملية
+        function aggregateMatches() {
+          return tAfter().get('lastReview', '') == bookingId
+            && (resource == null
+                ? (tAfter().get('ratingCount', 0) == tBefore().get('ratingCount', 0) + 1
+                   && tAfter().get('ratingSum', 0) == tBefore().get('ratingSum', 0) + request.resource.data.stars)
+                : (tAfter().get('ratingCount', 0) == tBefore().get('ratingCount', 0)
+                   && tAfter().get('ratingSum', 0) == tBefore().get('ratingSum', 0)
+                      - resource.data.stars + request.resource.data.stars));
+        }
+        allow read: if signedIn();
+        allow create, update: if signedIn()
+          && reviewBooking().guardianUid == request.auth.uid
+          && reviewBooking().therapistUid == uid
+          && reviewBooking().status == 'PAID'
+          && request.resource.data.keys().hasOnly(['stars', 'text', 'name', 'by', 'updatedAt'])
+          && request.resource.data.stars is int
+          && request.resource.data.stars >= 1 && request.resource.data.stars <= 5
+          && request.resource.data.text is string && request.resource.data.text.size() <= 300
+          && request.resource.data.name is string && request.resource.data.name.size() <= 40
+          && request.resource.data.by == request.auth.uid
+          && request.resource.data.updatedAt == request.time
+          // لازم المجموع يتحدّث بنفس العملية وبالفرق الصحيح
+          && aggregateMatches();
+        allow delete: if isOwner();
+      }
+
+      // طرق استلام الدفع: الأخصائي بس (ولي الأمر بيوصله نسخة بالحجز بعد القبول)
+      match /private/{doc} {
+        allow read, write: if signedIn() && request.auth.uid == uid;
+      }
+    }
+
+    // bookings/{guardianUid_childId}: الحجز المشترك بين ولي الأمر والأخصائي
+    //   PENDING → APPROVED/DECLINED (الأخصائي) → WAITING_CONFIRM (ولي الأمر + الإيصال)
+    //   → PAID (الأخصائي أكّد الاستلام). CANCELLED: ولي الأمر.
+    match /bookings/{bookingId} {
+      function isGuardian() {
+        return signedIn() && resource.data.guardianUid == request.auth.uid;
+      }
+      function isItsTherapist() {
+        return signedIn() && resource.data.therapistUid == request.auth.uid;
+      }
+
+      allow read: if isAdmin() || isGuardian() || isItsTherapist();
+
+      // ولي الأمر بينشئ الطلب (معرّفه بيبلّش بـ uid تبعه)، أو بيعيد الطلب بعد رفض/إلغاء
+      allow create: if signedIn()
+        && bookingId.matches(request.auth.uid + '_.+')
+        && request.resource.data.guardianUid == request.auth.uid
+        && request.resource.data.status == 'PENDING'
+        && request.resource.data.therapistUid is string;
+      allow update: if isOwner()
+        // ولي الأمر: طلب جديد بعد ما انرفض/انلغى
+        || (isGuardian() && resource.data.status in ['DECLINED', 'CANCELLED']
+            && request.resource.data.status == 'PENDING'
+            && request.resource.data.guardianUid == request.auth.uid)
+        // ولي الأمر: أرسل الدفعة والإيصال، أو لغى، أو عدّل الأذونات
+        || (isGuardian()
+            && changedOnly(['status', 'payMethod', 'paidAt', 'receiptPath', 'missingAt', 'shareReports', 'allowMessaging', 'allowVideoNotes'])
+            && (!('allowVideoNotes' in request.resource.data) || request.resource.data.allowVideoNotes is bool)
+            && request.resource.data.status in [resource.data.status, 'WAITING_CONFIRM', 'CANCELLED']
+            && (request.resource.data.status != 'WAITING_CONFIRM'
+                || resource.data.status in ['APPROVED', 'WAITING_CONFIRM']))
+        // الأخصائي: قبول/رفض، تأكيد الاستلام، «لم تصلني الدفعة»
+        || (isItsTherapist()
+            && changedOnly(['status', 'respondedAt', 'payee', 'confirmedAt', 'missingAt'])
+            && ((resource.data.status == 'PENDING' && request.resource.data.status in ['APPROVED', 'DECLINED'])
+                || (resource.data.status == 'WAITING_CONFIRM'
+                    && request.resource.data.status in ['WAITING_CONFIRM', 'PAID'])))
+        // تجديد الخطة الشهرية (الحجز مدفوع): ولي الأمر بيرسل دفعة التجديد مع الإيصال
+        || (isGuardian() && resource.data.status == 'PAID'
+            && changedOnly(['renewal', 'renewalMissingAt'])
+            && request.resource.data.renewal is map
+            && request.resource.data.renewal.keys().hasOnly(['payMethod', 'paidAt', 'receiptPath'])
+            && request.resource.data.renewal.payMethod in ['jawwalPay', 'bankOfPalestine', 'eWallet']
+            && request.resource.data.renewal.paidAt is timestamp
+            && request.resource.data.get('renewalMissingAt', null) == null)
+        // الأخصائي: «لم تصلني دفعة التجديد»، أو تأكيد الاستلام (الخطة بتتمدّد لحد planEnds)
+        || (isItsTherapist() && resource.data.status == 'PAID'
+            && resource.data.get('renewal', null) != null
+            && ((changedOnly(['renewalMissingAt'])
+                  && request.resource.data.renewalMissingAt is timestamp)
+                || (changedOnly(['renewal', 'renewalMissingAt', 'planEnds'])
+                  && request.resource.data.get('renewal', null) == null
+                  && request.resource.data.get('renewalMissingAt', null) == null
+                  && request.resource.data.planEnds is timestamp
+                  && request.resource.data.planEnds > request.time
+                  && request.resource.data.planEnds < request.time + duration.value(70, 'd')
+                  && request.resource.data.planEnds > resource.data.get('planEnds', timestamp.value(0)))))
+        // الأخصائي: ملاحظة سريعة لولي الأمر (بتظهر بصفحته الرئيسية)
+        || (isItsTherapist() && resource.data.status == 'PAID'
+            && changedOnly(['therapistNote'])
+            && request.resource.data.therapistNote is map
+            && request.resource.data.therapistNote.keys().hasOnly(['text', 'at'])
+            && request.resource.data.therapistNote.text is string
+            && request.resource.data.therapistNote.text.size() > 0
+            && request.resource.data.therapistNote.text.size() <= 200
+            && request.resource.data.therapistNote.at == request.time)
+        // الأخصائي: أنشطة خاصة بيفتحها للطفل (بتظهر بـ«هيا نلعب»، ومخفية لحد ما يفتحها)
+        || (isItsTherapist() && resource.data.status == 'PAID'
+            && changedOnly(['therapistActivities'])
+            && request.resource.data.therapistActivities is list
+            && request.resource.data.therapistActivities.size() <= 5
+            && request.resource.data.therapistActivities.hasOnly(['coloring']));
+      allow delete: if isOwner();
+
+      // bookings/{id}/receipts/{rid}: صورة إيصال التحويل مصغّرة (base64)،
+      // بدل Storage عشان نضل على الخطة المجانية. ولي الأمر بيرفع، والطرفين بيقرأوا.
+      match /receipts/{rid} {
+        function booking() {
+          return get(/databases/$(database)/documents/bookings/$(bookingId)).data;
+        }
+        allow read: if isAdmin() || (signedIn()
+          && (booking().guardianUid == request.auth.uid || booking().therapistUid == request.auth.uid));
+        allow create: if signedIn()
+          && booking().guardianUid == request.auth.uid
+          && request.resource.data.by == request.auth.uid
+          && request.resource.data.data is string
+          && request.resource.data.data.size() < 1000000
+          && request.resource.data.contentType in ['image/jpeg', 'image/png'];
+        allow update, delete: if isOwner();
+      }
+
+      // ===== المرحلة 2: بعد تأكيد الدفعة (PAID) بس =====
+      function paidBooking() {
+        return get(/databases/$(database)/documents/bookings/$(bookingId)).data;
+      }
+      function isPaidGuardian() {
+        return signedIn() && paidBooking().status == 'PAID'
+          && paidBooking().guardianUid == request.auth.uid;
+      }
+      function isPaidTherapist() {
+        return signedIn() && paidBooking().status == 'PAID'
+          && paidBooking().therapistUid == request.auth.uid;
+      }
+
+      // bookings/{id}/messages/{mid}: ملاحظات الطفل مع الأخصائي (زي واتساب، بتختفي بعد 24 ساعة بالتطبيق).
+      // ولي الأمر بيكتب ملاحظات الطفل (from=child)، والأخصائي ملاحظاته (from=therapist).
+      // بس إذا المراسلة مسموحة. ما في تعديل ولا حذف.
+      // ملاحظة فيديو: video = مسار على Supabase ({bookingId}/{uid تبع المرسل}-{ms}.mp4)،
+      // secs ≤ 30، وبس إذا ولي الأمر سامح بملاحظات الفيديو (allowVideoNotes).
+      match /messages/{mid} {
+        function validMessage() {
+          let d = request.resource.data;
+          return d.keys().hasOnly(['from', 'text', 'sticker', 'image', 'activity', 'video', 'secs', 'time'])
+            && d.keys().hasAll(['from', 'text', 'time'])
+            && d.time == request.time
+            && d.text is string && d.text.size() <= 500
+            && (!('sticker' in d) || d.sticker is bool)
+            && (!('image' in d) || (d.image is string && d.image.size() <= 120
+                && d.image.matches('assets/images/stickers/[a-z0-9_]+[.]png')))
+            && (!('activity' in d) || d.activity in ['cloud', 'feelings', 'proud'])
+            && (!('video' in d) || (d.video is string && d.video.size() <= 200
+                && d.video.matches(bookingId + '/' + request.auth.uid + '-[0-9]+[.](mp4|mov)')
+                && paidBooking().allowVideoNotes == true))
+            && (!('secs' in d) || (d.secs is int && d.secs >= 1 && d.secs <= 30));
+        }
+        allow read: if isAdmin() || isPaidGuardian() || isPaidTherapist();
+        allow create: if validMessage()
+          && paidBooking().allowMessaging == true
+          && ((isPaidGuardian() && request.resource.data.from == 'child')
+              || (isPaidTherapist() && request.resource.data.from == 'therapist'));
+        allow update, delete: if false;
+      }
+
+      // bookings/{id}/sessions/{sid}: مواعيد الجلسات.
+      // ولي الأمر بيحجز ويلغي ويأكد إتمام الجلسة، والأخصائي بيكتب الملخّص بس.
+      match /sessions/{sid} {
+        allow read: if isAdmin() || isPaidGuardian() || isPaidTherapist();
+        // mode: 'inPerson' = جلسة حضورية بعيادة الأخصائي (بلا الحقل = فيديو)
+        allow create: if isPaidGuardian()
+          && request.resource.data.keys().hasOnly(['start', 'minutes', 'note', 'remind', 'singlePaidUsd', 'mode', 'updatedAt'])
+          && request.resource.data.get('mode', 'video') in ['video', 'inPerson']
+          && request.resource.data.start is timestamp
+          && request.resource.data.minutes is int
+          && request.resource.data.minutes > 0 && request.resource.data.minutes <= 180
+          && request.resource.data.note is string && request.resource.data.note.size() <= 300;
+        allow update: if (isPaidGuardian()
+              && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['completedAt', 'updatedAt']))
+          || (isPaidTherapist()
+              && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['summary', 'updatedAt'])
+              && request.resource.data.summary is map
+              && request.resource.data.summary.summary is string
+              && request.resource.data.summary.summary.size() <= 1000);
+        allow delete: if isPaidGuardian();
+      }
+
+      // bookings/{id}/reports/{rid}: التقارير الأسبوعية.
+      // الأخصائي بيكتبها، وولي الأمر بيقرأها إذا سمح بمشاركة التقارير.
+      match /reports/{rid} {
+        allow read: if isAdmin() || isPaidTherapist()
+          || (isPaidGuardian() && paidBooking().shareReports == true);
+        allow create: if isPaidTherapist()
+          && request.resource.data.sentAt == request.time
+          && request.resource.data.summary is string && request.resource.data.summary.size() <= 1000
+          && request.resource.data.therapistView is string && request.resource.data.therapistView.size() <= 2000;
+        allow update, delete: if false;
+      }
+
+      // bookings/{id}/payments/{pid}: سجل الدفعات. الأخصائي بيكتب الدفعة لما يأكّد
+      // استلامها ("first" لأول دفعة، "r" + تاريخ نهاية الخطة للتجديد).
+      // الطرفين بيقرأوا، وما في تعديل ولا حذف إلا للأدمن.
+      match /payments/{pid} {
+        allow read: if isAdmin() || isPaidGuardian() || isPaidTherapist();
+        allow create: if isPaidTherapist()
+          && (pid == 'first' || pid.matches('r[0-9]{8}'))
+          && request.resource.data.keys().hasOnly(['kind', 'amountUsd', 'payMethod', 'invoice', 'paidAt', 'confirmedAt', 'receiptPath'])
+          && request.resource.data.kind in ['plan', 'single', 'renewal']
+          && (pid == 'first') == (request.resource.data.kind != 'renewal')
+          && request.resource.data.amountUsd is int
+          && request.resource.data.amountUsd > 0 && request.resource.data.amountUsd <= 10000
+          && request.resource.data.payMethod in ['jawwalPay', 'bankOfPalestine', 'eWallet']
+          && request.resource.data.invoice is string && request.resource.data.invoice.size() <= 20
+          && request.resource.data.confirmedAt == request.time;
+        allow update, delete: if isOwner();
+      }
+
+      // bookings/{id}/familyChat/{mid}: محادثة ولي الأمر مع الأخصائي (غير محادثة الطفل).
+      // كل طرف بيكتب رسائله بس، بعد تأكيد الدفع. ما في تعديل ولا حذف.
+      match /familyChat/{mid} {
+        allow read: if isAdmin() || isPaidGuardian() || isPaidTherapist();
+        allow create: if request.resource.data.keys().hasOnly(['from', 'text', 'time'])
+          && request.resource.data.text is string
+          && request.resource.data.text.size() > 0 && request.resource.data.text.size() <= 1000
+          && request.resource.data.time == request.time
+          && ((isPaidGuardian() && request.resource.data.from == 'guardian')
+              || (isPaidTherapist() && request.resource.data.from == 'therapist'));
+        allow update, delete: if false;
+      }
+
+      // bookings/{id}/calls/{sid}: تنظيم مكالمة الفيديو (WebRTC). الصوت والصورة
+      // بيروحوا مباشرة بين الجوالين، وهون بس العرض والرد ومسارات الاتصال.
+      // الأخصائي بيكتب العرض (offer)، وولي الأمر بيكتب الرد (answer). بعد الدفع بس.
+      // أول جهاز بيرد هو اللي بيمسك المكالمة: الرد بينكتب بس إذا ما في رد
+      // (جوال ولي الأمر ووضع الطفل على جوال تاني بنفس الحساب ما بيخربطوا على بعض).
+      // عرض جديد من الأخصائي بيمسح الرد ← أي جهاز بيقدر يرد من جديد.
+      match /calls/{sid} {
+        function validSdp(x) {
+          return x is map && x.keys().hasOnly(['type', 'sdp'])
+            && x.type is string && x.sdp is string && x.sdp.size() <= 20000;
+        }
+        allow read: if isPaidGuardian() || isPaidTherapist();
+        allow create, update: if (isPaidTherapist()
+              && request.resource.data.keys().hasOnly(['offer', 'offerAt', 'answer'])
+              && validSdp(request.resource.data.offer)
+              && request.resource.data.offerAt == request.time
+              && request.resource.data.answer == null)
+          || (isPaidGuardian() && resource != null
+              && resource.data.get('answer', null) == null
+              && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['answer', 'answerAt'])
+              && validSdp(request.resource.data.answer)
+              && request.resource.data.answerAt == request.time);
+        allow delete: if isPaidTherapist();
+
+        match /candidates/{cid} {
+          allow read: if isPaidGuardian() || isPaidTherapist();
+          allow create: if request.resource.data.keys().hasOnly(['from', 'candidate', 'sdpMid', 'sdpMLineIndex', 'at'])
+            && request.resource.data.candidate is string && request.resource.data.candidate.size() <= 1000
+            && request.resource.data.at == request.time
+            && ((isPaidTherapist() && request.resource.data.from == 'therapist')
+                || (isPaidGuardian() && request.resource.data.from == 'guardian'));
+          allow update: if false;
+          allow delete: if isPaidTherapist();
+        }
+      }
+    }
+
+    // الأدمن: كل الدفعات مرة وحدة (لمراجعة فواتير الأخصائيين)
+    match /{path=**}/payments/{pid} {
+      allow read: if isAdmin();
+    }
+
+    // الأدمن: كل الأطفال مرة وحدة (عددهم وقائمتهم بلوحة الإدارة)
+    match /{path=**}/children/{childId} {
+      allow read: if isAdmin();
+    }
+
+    // الأدمن: كل الجلسات والتقارير الأسبوعية مرة وحدة (شاشة التقارير وجلسات ولي الأمر)
+    match /{path=**}/sessions/{sid} {
+      allow read: if isAdmin();
+    }
+    match /{path=**}/reports/{rid} {
+      allow read: if isAdmin();
+    }
+
+    // ===== بيانات الإدارة (لوحة الويب) =====
+
+    function validImage() {
+      return request.resource.data.keys().hasOnly(['data', 'contentType', 'by', 'createdAt'])
+        && request.resource.data.by == request.auth.uid
+        && request.resource.data.data is string
+        && request.resource.data.data.size() < 1000000
+        && request.resource.data.contentType in ['image/jpeg', 'image/png'];
+    }
+
+    // therapist_billing/{uid}: اشتراك الأخصائي. الأخصائي بيسجّل تاريخ انضمامه مرة
+    // وحدة (وقت السيرفر)، والأدمن بس بيغيّر (paidUntil بعد قبول الفاتورة).
+    match /therapist_billing/{uid} {
+      allow read: if isAdmin() || (signedIn() && request.auth.uid == uid);
+      allow create: if isOwner() || (isTherapist() && request.auth.uid == uid
+        && request.resource.data.keys().hasOnly(['joinedAt'])
+        && request.resource.data.joinedAt == request.time);
+      allow update, delete: if isOwner();
+    }
+
+    // therapist_invoices/{uid_YYYY-MM}: فاتورة اشتراك الأخصائي (15%) مع الإيصال.
+    // الأخصائي بيرسلها (وبيعيد إرسالها إذا انرفضت)، والأدمن بس بيقبل أو بيرفض.
+    match /therapist_invoices/{invoiceId} {
+      function validInvoice() {
+        let d = request.resource.data;
+        return d.keys().hasOnly(['therapistUid', 'therapistName', 'month', 'amountUsd', 'paymentsTotalUsd',
+                                 'paymentsCount', 'payMethod', 'receiptPath', 'sentAt', 'status'])
+          && d.paymentsCount is int && d.paymentsCount >= 0
+          && d.therapistUid == request.auth.uid
+          && d.month is string && d.month.matches('[0-9]{4}-[0-9]{2}')
+          && invoiceId == request.auth.uid + '_' + d.month
+          && d.therapistName is string && d.therapistName.size() <= 80
+          && d.amountUsd is number && d.amountUsd >= 0 && d.amountUsd < 100000
+          && d.paymentsTotalUsd is number && d.paymentsTotalUsd >= 0
+          && d.payMethod is string && d.payMethod.size() <= 40
+          && d.receiptPath is string && d.receiptPath.size() <= 300
+          && d.sentAt == request.time
+          && d.status == 'UNDER_REVIEW';
+      }
+      allow read: if isAdmin() || (signedIn() && resource.data.therapistUid == request.auth.uid);
+      allow create: if isTherapist() && validInvoice();
+      allow update: if (isTherapist() && resource.data.therapistUid == request.auth.uid
+            && resource.data.status == 'REJECTED' && validInvoice())
+        // تأكيد/رفض إيصال الاشتراك: مدير النظام بس
+        || (isOwner()
+            && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['status', 'reviewedAt', 'reviewedBy', 'note'])
+            && request.resource.data.status in ['UNDER_REVIEW', 'APPROVED', 'REJECTED']);
+      allow delete: if isOwner();
+
+      match /receipts/{rid} {
+        allow read: if isAdmin() || (signedIn() && invoiceId.matches(request.auth.uid + '_.+'));
+        allow create: if isTherapist() && invoiceId.matches(request.auth.uid + '_[0-9]{4}-[0-9]{2}') && validImage();
+        allow update, delete: if isOwner();
+      }
+    }
+
+    // therapist_applications/{uid}: طلب انضمام أخصائي. المتقدّم بيدخل بحساب مجهول
+    // (Anonymous)، بيرفع الوثائق وبعدين الطلب، وبيقدر يقرأ طلبه بس. الأدمن بيغيّر الحالة.
+    match /therapist_applications/{uid} {
+      function validApplication() {
+        let d = request.resource.data;
+        return d.keys().hasOnly(['name', 'email', 'phone', 'country', 'city', 'title', 'years', 'specialties',
+                                 'signLevel', 'licenseNo', 'issuer', 'documents', 'status', 'sentAt'])
+          && d.name is string && d.name.size() > 0 && d.name.size() <= 80
+          && d.email is string && d.email.size() <= 120
+          && d.phone is string && d.phone.size() <= 30
+          && d.country is string && d.country.size() <= 40
+          && d.city is string && d.city.size() <= 60
+          && d.title is string && d.title.size() <= 60
+          && d.years is string && d.years.size() <= 40
+          && d.specialties is list && d.specialties.size() <= 10
+          && d.signLevel is string && d.signLevel.size() <= 40
+          && d.licenseNo is string && d.licenseNo.size() <= 60
+          && d.issuer is string && d.issuer.size() <= 80
+          && d.documents is list && d.documents.size() <= 4
+          && d.status == 'RECEIVED'
+          && d.sentAt == request.time;
+      }
+      allow read: if isAdmin() || (applicantSignedIn() && request.auth.uid == uid);
+      allow create: if applicantSignedIn() && request.auth.uid == uid && validApplication();
+      // قرار طلب الانضمام: المشرف أو مدير النظام
+      allow update: if isSupervisor()
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['status', 'note', 'reviewedAt', 'reviewedBy'])
+        && request.resource.data.status in ['RECEIVED', 'MISSING_DOCUMENTS', 'DOCUMENTS_REVIEWED', 'INTERVIEW', 'APPROVED', 'REJECTED'];
+      allow delete: if isOwner();
+
+      // الوثائق: 4 بالكثير (d0..d3)، بتنرفع قبل ما ينبعت الطلب، وما بتتعدّل بعدها
+      match /documents/{docId} {
+        allow read: if isAdmin() || (applicantSignedIn() && request.auth.uid == uid);
+        allow create: if applicantSignedIn() && request.auth.uid == uid
+          && docId in ['d0', 'd1', 'd2', 'd3']
+          && !exists(/databases/$(database)/documents/therapist_applications/$(uid))
+          && validImage();
+        allow update, delete: if isOwner();
+      }
+    }
+
+    // protection_requests/{id}: طلب حماية طفل — من الأخصائي للإدارة بس
+    // (ولي الأمر ما بيقرأه). لازم يكون الطفل من أطفاله (حجز مدفوع).
+    // الأخصائي بيلغي طلبه وهو قيد المراجعة، والأدمن بيقرر.
+    match /protection_requests/{id} {
+      function validProtection() {
+        let d = request.resource.data;
+        let b = /databases/$(database)/documents/bookings/$(d.bookingId);
+        return d.keys().hasOnly(['therapistUid', 'therapistName', 'bookingId', 'childName', 'reasons', 'details',
+                                 'asks', 'urgent', 'slot', 'status', 'sentAt'])
+          && d.therapistUid == request.auth.uid
+          && d.therapistName is string && d.therapistName.size() <= 80
+          && d.bookingId is string && d.bookingId.size() <= 200
+          && exists(b) && get(b).data.therapistUid == request.auth.uid && get(b).data.status == 'PAID'
+          && d.childName is string && d.childName.size() <= 60
+          && d.reasons is list && d.reasons.size() <= 4
+          && d.details is string && d.details.size() <= 300
+          && d.asks is list && d.asks.size() <= 3
+          && d.urgent is bool
+          && (d.slot == null || d.slot is timestamp)
+          && d.status == 'REVIEW'
+          && d.sentAt == request.time;
+      }
+      allow read: if isAdmin() || (signedIn() && resource.data.therapistUid == request.auth.uid);
+      allow create: if isTherapist() && validProtection();
+      allow update: if (isTherapist() && resource.data.therapistUid == request.auth.uid
+            && resource.data.status == 'REVIEW'
+            && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['status'])
+            && request.resource.data.status == 'CANCELLED')
+        // قرار حماية الطفل: المشرف أو مدير النظام
+        || (isSupervisor()
+            && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['status', 'note', 'reviewedAt', 'reviewedBy'])
+            && request.resource.data.status in ['REVIEW', 'APPROVED', 'REJECTED', 'CANCELLED', 'CLOSED']);
+      allow delete: if isOwner();
+    }
+
+    // support_requests/{id}: «التواصل مع الدعم». المستخدم بيبعت ويقرأ طلباته بس،
+    // وما بيعدّلها. الأدمن بيرد ويغيّر الحالة.
+    match /support_requests/{id} {
+      allow read: if isAdmin() || (signedIn() && resource.data.uid == request.auth.uid);
+      allow create: if signedIn()
+        && request.resource.data.keys().hasOnly(['number', 'uid', 'name', 'email', 'role', 'category',
+                                                 'subject', 'message', 'status', 'createdAt', 'attachmentPath'])
+        && request.resource.data.uid == request.auth.uid
+        // لقطة الشاشة بـ bucket "support" على Supabase: المسار بس، وبالضبط {uid}/{id}.jpg
+        && (request.resource.data.get('attachmentPath', null) == null
+            || request.resource.data.attachmentPath == request.auth.uid + '/' + id + '.jpg')
+        && request.resource.data.email == request.auth.token.email
+        && request.resource.data.number is string && request.resource.data.number.size() <= 20
+        && request.resource.data.name is string && request.resource.data.name.size() <= 80
+        // الدور لازم يطابق دوره الحقيقي بـ users/{uid} (ما بيقدر يكتب دور غيره)
+        && request.resource.data.role == get(/databases/$(database)/documents/users/$(request.auth.uid)).data.role
+        && request.resource.data.category is string && request.resource.data.category.size() <= 40
+        && request.resource.data.subject is string && request.resource.data.subject.size() > 0
+        && request.resource.data.subject.size() <= 120
+        && request.resource.data.message is string && request.resource.data.message.size() > 0
+        && request.resource.data.message.size() <= 2000
+        && request.resource.data.status == 'OPEN'
+        && request.resource.data.createdAt == request.time;
+      // الرد على الدعم: كل الفريق (حتى الدعم الفني)
+      allow update: if isAdmin()
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['status', 'reply', 'repliedAt', 'repliedBy'])
+        && request.resource.data.status in ['OPEN', 'ANSWERED', 'CLOSED'];
+      allow delete: if isOwner();
+    }
+
+    // config/app: إعدادات المنصّة (حدود الأسعار، النسبة، الفترة المجانية).
+    // أي حساب داخل بيقرأ، ومدير النظام بس بيعدّل.
+    match /config/{doc} {
+      allow read: if signedIn();
+      allow write: if isOwner();
+    }
+
+    // أي مجموعة ثانية مقفلة لحد ما نضيف قواعدها
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}

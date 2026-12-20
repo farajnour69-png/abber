@@ -1,0 +1,83 @@
+# Miscellaneous
+*.class
+*.log
+*.pyc
+*.swp
+.DS_Store
+.atom/
+.build/
+.buildlog/
+.history
+.svn/
+.swiftpm/
+migrate_working_dir/
+
+# IntelliJ related
+*.iml
+*.ipr
+*.iws
+.idea/
+
+# The .vscode folder contains launch configuration and tasks you configure in
+# VS Code which you may wish to be included in version control, so this line
+# is commented out by default.
+#.vscode/
+
+# Flutter/Dart/Pub related
+**/doc/api/
+**/ios/Flutter/.last_build_id
+.dart_tool/
+.flutter-plugins-dependencies
+.pub-cache/
+.pub/
+/build/
+/coverage/
+
+# Symbolication related
+app.*.symbols
+
+# Obfuscation related
+app.*.map.json
+
+# Android Studio will place build artifacts here
+/android/app/debug
+/android/app/profile
+/android/app/release
+
+# Widget Preview related
+.widget_preview/
+
+# ===== عَبِّر =====
+# Unity: ملفات مؤقتة كبيرة (بتنبني من جديد لحالها)
+/unity/**/[Ll]ibrary/
+/unity/**/[Tt]emp/
+/unity/**/[Ll]ogs/
+/unity/**/[Oo]bj/
+/unity/**/[Bb]uild/
+/unity/**/[Bb]uilds/
+/unity/**/[Uu]ser[Ss]ettings/
+/unity/**/.vs/
+/unity/**/*.csproj
+/unity/**/*.sln
+/unity/**/*.slnx
+
+# Visual Studio
+.vs/
+
+# Android: مسارات الجهاز ومفاتيح التوقيع
+/android/local.properties
+/android/key.properties
+*.jks
+*.keystore
+
+# أسرار (احتياط)
+.env
+.env.*
+*service_role*
+*.pem
+
+# إعدادات Claude المحلية
+.claude/settings.local.json
+
+# ��� ����� �������� (����)
+/tools/.video_cache/
