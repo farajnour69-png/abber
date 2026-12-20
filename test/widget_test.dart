@@ -470,6 +470,9 @@ void main() {
       addTearDown(tester.view.reset);
       final kid = demoChildren.first;
       addTearDown(() => therapistActivities.value = const {});
+      final round0 = progressOf(kid).coloringRound;
+      progressOf(kid).coloringRound = 0;
+      addTearDown(() => progressOf(kid).coloringRound = round0);
       // مخفي: مش بقائمة الألعاب ولا بأنشطة المحادثة
       expect(kidGames.any((g) => g.id == 'coloring'), isFalse);
       expect(chatActivity('coloring'), isNull);
@@ -522,6 +525,23 @@ void main() {
       await tester.pump();
       expect(find.text('برافو! لوّنت الدائرة 🎉'), findsOneWidget);
 
+      // كل الألوان: قوس قزح، وبعدين فاتح/غامق
+      Color picked() => ((tester.widget<Container>(find.byKey(const ValueKey('coloring-color'))).decoration
+              as BoxDecoration)
+          .color!);
+      expect(picked(), coloringColor(0, .5));
+      final hue = tester.getRect(find.byKey(const ValueKey('coloring-hue')));
+      await tester.tapAt(hue.centerLeft + Offset(hue.width * 0.62, 0));
+      await tester.pump();
+      expect(coloringColorName(0.62 * 360, .5), 'أزرق');
+      expect(picked(), coloringColor(0.62 * 360, .5));
+      final shade = tester.getRect(find.byKey(const ValueKey('coloring-shade')));
+      await tester.tapAt(shade.centerLeft + Offset(shade.width * 0.15, 0));
+      await tester.pump();
+      expect(picked(), coloringColor(0.62 * 360, .15));
+      expect(coloringColorName(0.62 * 360, .15), 'أزرق فاتح');
+      expect(coloringColorName(0, 1), 'أسود');
+
       await tester.tap(find.byKey(const ValueKey('coloring-next')));
       await tester.pump();
       expect(
@@ -529,10 +549,19 @@ void main() {
         findsOneWidget,
       );
       expect(
-        find.textContaining('الشكل 2 من ${coloringShapes.length}'),
+        find.textContaining('الشكل 2 من 2'),
         findsOneWidget,
       );
       expect(find.textContaining('تلوّن 0٪'), findsOneWidget);
+      // آخر شكل بالجولة ← انتهيت، والجولة الجاية بتكمّل من بعدهم
+      expect(find.text('انتهيت'), findsOneWidget);
+      await tester.tap(find.byKey(const ValueKey('coloring-next')));
+      await tester.pumpAndSettle();
+      expect(find.text('لوّنت الشكلين! 🎨'), findsOneWidget);
+      expect(progressOf(kid).coloringRound, 1);
+      expect(coloringRoundShapes(1).map((i) => coloringShapes[i].$1), ['المثلث', 'المستطيل']);
+      expect(coloringRoundShapes(2).map((i) => coloringShapes[i].$1), ['المعيّن', 'النجمة']);
+      expect(coloringRoundShapes(3), coloringRoundShapes(0)); // بتلفّ
     },
   );
 

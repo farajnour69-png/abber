@@ -49,7 +49,7 @@ const kidGames = [
 ];
 
 /// نشاط خاص بالأخصائي (مش بـ kidGames، بيظهر بس لما يفعّله)
-const _coloringGame = KidGame('coloring', 'لوّن الأشكال', 'لوّن الشكل وخلّي اللون جوّا الخط', 5, '6 أشكال');
+const _coloringGame = KidGame('coloring', 'لوّن الأشكال', 'لوّن الشكل وخلّي اللون جوّا الخط', 5, 'شكلين');
 
 /// "2 ألعاب عن المشاعر" بكرت الرئيسية
 String get kidGamesLine => switch (kidGames.length) {

@@ -12,6 +12,7 @@ import 'kid_widgets.dart';
 // لوّن الأشكال: نشاط خاص بيبعته الأخصائي للطفل (مش بقائمة الألعاب).
 // أشكال هندسية كبيرة، والطفل بيلوّن بإصبعه. اللون ما بيطلع برا خطوط الشكل،
 // وبنحسب قديش تلوّن منه، عشان يتدرّب يتحكّم بحركة إيده.
+// كل مرة بيلعب فيها شكلين بس ([coloringPerRound])، والمرة الجاية بيكمّل من بعدهم.
 // ===================================================================
 
 /// الأشكال بالترتيب (الاسم، المسار على مربع 1×1)
@@ -36,15 +37,39 @@ final _starPoints = [
     ),
 ];
 
-/// ألوان كبيرة وواضحة (الاسم للقارئ الصوتي)
-const coloringPalette = <(String, Color)>[
-  ('أحمر', Color(0xFFE53935)),
-  ('برتقالي', Color(0xFFFB8C00)),
-  ('أصفر', Color(0xFFFDD835)),
-  ('أخضر', Color(0xFF43A047)),
-  ('أزرق', Color(0xFF1E88E5)),
-  ('بنفسجي', Color(0xFF8E24AA)),
-];
+/// كل الألوان: الطفل بيختار أي لون من قوس قزح، وبعدين فاتح أو غامق.
+/// [hue] من 0 لـ 360، و[shade] من 0 (فاتح كتير) لـ 1 (غامق كتير)، والنص هو اللون الصافي.
+Color coloringColor(double hue, double shade) =>
+    HSLColor.fromAHSL(1, hue % 360, 1, (.92 - shade * .84).clamp(0, 1)).toColor();
+
+/// اسم تقريبي للون (للقارئ الصوتي)
+String coloringColorName(double hue, double shade) {
+  if (shade >= .93) return 'أسود';
+  final h = hue % 360;
+  final base = h < 15 || h >= 345
+      ? 'أحمر'
+      : h < 45
+          ? 'برتقالي'
+          : h < 70
+              ? 'أصفر'
+              : h < 160
+                  ? 'أخضر'
+                  : h < 200
+                      ? 'سماوي'
+                      : h < 255
+                          ? 'أزرق'
+                          : h < 300
+                              ? 'بنفسجي'
+                              : 'زهري';
+  return shade < .3 ? '$base فاتح' : shade > .7 ? '$base غامق' : base;
+}
+
+/// كم شكل بكل جولة
+const coloringPerRound = 2;
+
+/// أشكال الجولة رقم [round] (بتلفّ لما تخلص الأشكال)
+List<int> coloringRoundShapes(int round) =>
+    [for (var i = 0; i < coloringPerRound; i++) (round * coloringPerRound + i) % coloringShapes.length];
 
 /// لما يتلوّن هالقدّ من الشكل بنقول برافو
 const coloringDoneAt = 0.85;
@@ -70,15 +95,19 @@ class ColoringGameScreen extends StatefulWidget {
 }
 
 class _ColoringGameScreenState extends State<ColoringGameScreen> {
-  int _shape = 0;
-  Color _color = coloringPalette.first.$2;
+  late final _round = coloringRoundShapes(progressOf(widget.child).coloringRound);
+  int _step = 0; // الشكل كم بالجولة
+  double _hue = 0; // أحمر
+  double _shade = .5; // اللون الصافي
+  Color get _color => coloringColor(_hue, _shade);
   final _strokes = <_Stroke>[];
   final _covered = <int>{};
-  late Set<int> _inside = _insideCells(0);
+  late Set<int> _inside = _insideCells(_shape);
   bool _done = false;
 
+  int get _shape => _round[_step];
   String get _name => coloringShapes[_shape].$1;
-  bool get _last => _shape == coloringShapes.length - 1;
+  bool get _last => _step == _round.length - 1;
   double get _progress => _inside.isEmpty ? 0 : _covered.length / _inside.length;
 
   /// خانات الشبكة اللي جوّا الشكل
@@ -142,7 +171,7 @@ class _ColoringGameScreenState extends State<ColoringGameScreen> {
   Future<void> _next() async {
     if (!_last) {
       setState(() {
-        _shape++;
+        _step++;
         _inside = _insideCells(_shape);
         _strokes.clear();
         _covered.clear();
@@ -150,11 +179,11 @@ class _ColoringGameScreenState extends State<ColoringGameScreen> {
       });
       return;
     }
-    progressOf(widget.child).finishGame();
+    progressOf(widget.child).finishColoringRound();
     await showDialog<void>(
       context: context,
       builder: (d) => AlertDialog(
-        title: const Text('لوّنت كل الأشكال! 🎨', textAlign: TextAlign.center),
+        title: const Text('لوّنت الشكلين! 🎨', textAlign: TextAlign.center),
         content: Column(
           mainAxisSize: MainAxisSize.min,
           children: [
@@ -169,28 +198,119 @@ class _ColoringGameScreenState extends State<ColoringGameScreen> {
     if (mounted) Navigator.pop(context);
   }
 
-  Widget _swatch(String name, Color c) {
-    final on = c == _color;
+  /// شريط كبير بتدرّج، الطفل بيكبس أو بيسحب عليه ليختار.
+  /// [value] من 0 لـ 1 من الشمال لليمين (بغض النظر عن اتجاه الشاشة).
+  Widget _bar({
+    required Key key,
+    required String label,
+    required String Function(double v) describe,
+    required List<Color> colors,
+    required double value,
+    required ValueChanged<double> onChanged,
+  }) {
+    const h = 44.0;
+    final up = (value + .05).clamp(0.0, 1.0), down = (value - .05).clamp(0.0, 1.0);
     return Semantics(
-      button: true,
-      selected: on,
-      label: 'اللون $name',
+      slider: true,
+      label: label,
+      value: describe(value),
+      increasedValue: describe(up),
+      decreasedValue: describe(down),
+      onIncrease: () => onChanged(up),
+      onDecrease: () => onChanged(down),
       excludeSemantics: true,
-      child: GestureDetector(
-        onTap: () => setState(() => _color = c),
-        child: AnimatedContainer(
-          duration: const Duration(milliseconds: 150),
-          width: kidMinTap * (on ? .9 : .75),
-          height: kidMinTap * (on ? .9 : .75),
-          decoration: BoxDecoration(
-            color: c,
-            shape: BoxShape.circle,
-            border: Border.all(color: on ? kidInk : Colors.white, width: on ? 4 : 3),
-            boxShadow: const [BoxShadow(color: Color(0x2618274B), blurRadius: 6, offset: Offset(0, 2))],
+      child: LayoutBuilder(builder: (context, c) {
+        final w = c.maxWidth;
+        void pick(Offset p) => onChanged((p.dx / w).clamp(0, 1));
+        return GestureDetector(
+          key: key,
+          onTapDown: (d) => pick(d.localPosition),
+          onHorizontalDragStart: (d) => pick(d.localPosition),
+          onHorizontalDragUpdate: (d) => pick(d.localPosition),
+          child: SizedBox(
+            height: h + 8,
+            child: Stack(
+              clipBehavior: Clip.none,
+              children: [
+                Positioned(
+                  left: 0,
+                  right: 0,
+                  top: 4,
+                  height: h,
+                  child: DecoratedBox(
+                    decoration: BoxDecoration(
+                      borderRadius: BorderRadius.circular(h / 2),
+                      border: Border.all(color: Colors.white, width: 3),
+                      gradient: LinearGradient(colors: colors),
+                      boxShadow: const [BoxShadow(color: Color(0x2618274B), blurRadius: 6, offset: Offset(0, 2))],
+                    ),
+                  ),
+                ),
+                Positioned(
+                  left: (value * w - (h + 8) / 2).clamp(0, max(0, w - h - 8)),
+                  top: 0,
+                  width: h + 8,
+                  height: h + 8,
+                  child: DecoratedBox(
+                    decoration: BoxDecoration(
+                      shape: BoxShape.circle,
+                      color: _color,
+                      border: Border.all(color: kidInk, width: 4),
+                    ),
+                  ),
+                ),
+              ],
+            ),
           ),
-          child: on ? const Icon(Icons.check_rounded, color: Colors.white, size: 28) : null,
+        );
+      }),
+    );
+  }
+
+  Widget _picker() {
+    final name = coloringColorName(_hue, _shade);
+    return Row(
+      children: [
+        Semantics(
+          label: 'اللون المختار: $name',
+          excludeSemantics: true,
+          child: Container(
+            key: const ValueKey('coloring-color'),
+            width: kidMinTap,
+            height: kidMinTap,
+            decoration: BoxDecoration(
+              color: _color,
+              shape: BoxShape.circle,
+              border: Border.all(color: Colors.white, width: 4),
+              boxShadow: const [BoxShadow(color: Color(0x2618274B), blurRadius: 6, offset: Offset(0, 2))],
+            ),
+          ),
         ),
-      ),
+        const SizedBox(width: 12),
+        Expanded(
+          child: Column(
+            children: [
+              _bar(
+                key: const ValueKey('coloring-hue'),
+                label: 'اختار اللون',
+                describe: (v) => coloringColorName(v * 360, _shade),
+                colors: [for (var h = 0; h <= 360; h += 30) coloringColor(h.toDouble(), .5)],
+                value: _hue / 360,
+                onChanged: (v) => setState(() => _hue = v * 360),
+              ),
+              const SizedBox(height: 6),
+              _bar(
+                key: const ValueKey('coloring-shade'),
+                label: 'فاتح أو غامق',
+                describe: (v) => coloringColorName(_hue, v),
+                colors: [for (var i = 0; i <= 4; i++) coloringColor(_hue, i / 4)],
+                value: _shade,
+                onChanged: (v) => setState(() => _shade = v),
+              ),
+            ],
+          ),
+        ),
+      ],
     );
   }
 
@@ -220,7 +340,7 @@ class _ColoringGameScreenState extends State<ColoringGameScreen> {
                     textAlign: TextAlign.center,
                     style: const TextStyle(fontSize: 18, fontWeight: FontWeight.w700, color: kidInk)),
                 const SizedBox(height: 4),
-                Text('الشكل ${_shape + 1} من ${coloringShapes.length} · تلوّن $pct٪',
+                Text('الشكل ${_step + 1} من ${_round.length} · تلوّن $pct٪',
                     style: const TextStyle(fontSize: 12, color: kidGrey)),
                 const SizedBox(height: 6),
                 ClipRRect(
@@ -255,12 +375,7 @@ class _ColoringGameScreenState extends State<ColoringGameScreen> {
                   }),
                 ),
                 const SizedBox(height: 12),
-                Wrap(
-                  alignment: WrapAlignment.center,
-                  spacing: 10,
-                  runSpacing: 10,
-                  children: [for (final (n, c) in coloringPalette) _swatch(n, c)],
-                ),
+                Directionality(textDirection: TextDirection.ltr, child: _picker()),
                 const SizedBox(height: 14),
                 Row(
                   children: [

@@ -218,6 +218,7 @@ class ChildProgress {
     this.breathingDone = 0,
     this.feelingAnswers = 0,
     this.therapistBadges = 0,
+    this.coloringRound = 0,
     List<CheckIn>? checkIns,
     Set<DateTime>? activeDays,
   })  : checkIns = checkIns ?? [],
@@ -238,6 +239,9 @@ class ChildProgress {
   /// أوسمة من الأخصائي (وسام من رفيقي). TODO: الأخصائي بيعطيها من تطبيقه
   int therapistBadges;
 
+  /// جولات «لوّن الأشكال» اللي خلّصها (كل جولة شكلين، والجولة الجاية بتكمّل من بعدهم)
+  int coloringRound;
+
   /// الأيام اللي عمل فيها أي نشاط (7 أيام: مش لازم ورا بعض)
   final Set<DateTime> activeDays;
 
@@ -251,6 +255,10 @@ class ChildProgress {
 
   void finishStory() => _did(() => storiesDone++);
   void finishGame() => _did(() => gamesPlayed++);
+  void finishColoringRound() => _did(() {
+        gamesPlayed++;
+        coloringRound++;
+      });
   void finishBreathing() => _did(() => breathingDone++);
   void correctFeelingAnswer() => _did(() => feelingAnswers++);
 
@@ -570,6 +578,7 @@ Map<String, dynamic> progressToMap(ChildProgress p) => {
       'breathingDone': p.breathingDone,
       'feelingAnswers': p.feelingAnswers,
       'therapistBadges': p.therapistBadges,
+      'coloringRound': p.coloringRound,
       'reviewsDone': p.reviewsDone.toList()..sort(),
       'activeDays': [for (final d in p.activeDays) d.toIso8601String().substring(0, 10)]..sort(),
       'checkIns': [
@@ -600,6 +609,7 @@ ChildProgress progressFromMap(String childName, Map<String, dynamic> d) {
     breathingDone: n('breathingDone'),
     feelingAnswers: n('feelingAnswers'),
     therapistBadges: n('therapistBadges'),
+    coloringRound: n('coloringRound'),
     activeDays: {for (final s in (d['activeDays'] as List? ?? const [])) ?date(s)},
     checkIns: [
       for (final raw in (d['checkIns'] as List? ?? const []))
